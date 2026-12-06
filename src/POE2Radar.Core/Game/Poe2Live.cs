@@ -112,13 +112,13 @@ public sealed partial class Poe2Live
     /// <summary>A static tile-based landmark: a notable terrain feature and its grid centroid.
     /// <paramref name="CuratedName"/> is an optional curated friendly label (null when none matches);
     /// <paramref name="Name"/> is the derived-from-path fallback.</summary>
-    public readonly record struct Landmark(string Name, string Path, System.Numerics.Vector2 Center, int TileCount, string? CuratedName = null)
+    public readonly record struct Landmark(string Name, string Path, System.Numerics.Vector2 Center, int TileCount, string? CuratedName = null, uint? EntityId = null)
     {
         /// <summary>Stable per-CLUSTER identity for nav selection. A tile path can now yield several
         /// landmarks (one per spatial cluster — e.g. each stair-up section of a multi-level dungeon),
         /// so the path alone is ambiguous; qualify it with the integer centroid, which is stable per
         /// area (tiles are static terrain).</summary>
-        public string Key => $"{Path}@{(int)Center.X},{(int)Center.Y}";
+        public string Key => EntityId is { } id ? $"{Path}@{id}" : $"{Path}@{(int)Center.X},{(int)Center.Y}";
     }
 
     /// <summary>
@@ -389,32 +389,10 @@ public sealed partial class Poe2Live
         }
 
         var dots = new List<EntityDot>(256);
-        var head = Ptr(areaInstance + Poe2.AreaInstance.AwakeEntities);
-        _reader.TryReadStruct<int>(areaInstance + Poe2.AreaInstance.AwakeEntities + 8, out var size);
-        if (head == 0 || size <= 0 || size > 100000) return dots;
-
-        var root = Ptr(head + Poe2.StdMapNode.Parent);
-        _entQueue.Clear(); _entQueue.Enqueue(root);
-        _entVisited.Clear();
         _modReadBudget = ModReadBudgetPerPass;
         _itemReadBudget = ItemReadBudgetPerPass;
-        while (_entQueue.Count > 0 && _entVisited.Count < 200000)
+        foreach (var (id, entity) in ReadEntityMap(areaInstance + Poe2.AreaInstance.AwakeEntities))
         {
-            var node = _entQueue.Dequeue();
-            if (node == 0 || node == head || !_entVisited.Add(node)) continue;
-
-            // One read for the whole node — Left/Right/IsNil/KeyId/ValueEntityPtr are contiguous in
-            // 48 bytes, so this replaces 5 separate ReadProcessMemory syscalls per node with one.
-            if (_reader.TryReadBytes(node, _nodeBuf) < _nodeBuf.Length) continue;
-            if (_nodeBuf[Poe2.StdMapNode.IsNil] != 0) continue; // sentinel/nil — don't traverse its children
-
-            var id = BitConverter.ToUInt32(_nodeBuf, Poe2.StdMapNode.KeyId);
-            var entity = (nint)BitConverter.ToInt64(_nodeBuf, Poe2.StdMapNode.ValueEntityPtr);
-            _entQueue.Enqueue((nint)BitConverter.ToInt64(_nodeBuf, Poe2.StdMapNode.Left));
-            _entQueue.Enqueue((nint)BitConverter.ToInt64(_nodeBuf, Poe2.StdMapNode.Right));
-
-            if (entity == 0 || id >= Poe2.EntityList.VisualIdThreshold) continue;
-
             // Recycle guard: entity object addresses are reused within an area as things die/spawn.
             // The std::map key id is the stable per-entity identity (monotonic, never reused in an
             // area), so if THIS address now carries a different id than we cached it under, the prior
@@ -449,6 +427,54 @@ public sealed partial class Poe2Live
                 poi, ReadReaction(entity), rarity, opened, iconComplete, mods, itemArt, itemIdentified, itemName));
         }
         return dots;
+    }
+
+    public readonly record struct MapEntity(uint Id, string Path, System.Numerics.Vector2 Grid, bool Sleeping);
+
+    /// <summary>Read only the path and position from the sleeping map.</summary>
+    public IEnumerable<MapEntity> SleepingMapEntities(nint areaInstance)
+    {
+        foreach (var (id, entity) in ReadEntityMap(areaInstance + Poe2.AreaInstance.SleepingEntities))
+        {
+            var path = ReadMetadata(entity);
+            if (!path.StartsWith("Metadata/", StringComparison.Ordinal)) continue;
+            // Resolve directly here so partially loaded sleeping entities don't poison the awake cache.
+            var render = ResolveComponent(entity, "Render");
+            if (render == 0 || !_reader.TryReadStruct<Vector3>(render + Poe2.Render.CurrentWorldPosition, out var world))
+                continue;
+            yield return new MapEntity(id, path,
+                new System.Numerics.Vector2(world.X, world.Y) / Poe2.WorldToGridRatio, true);
+        }
+    }
+
+    private IEnumerable<(uint Id, nint Entity)> ReadEntityMap(nint map)
+    {
+        var head = Ptr(map);
+        _reader.TryReadStruct<int>(map + 8, out var size);
+        if (head == 0 || size <= 0 || size > 100000) yield break;
+
+        var root = Ptr(head + Poe2.StdMapNode.Parent);
+        _entQueue.Clear(); _entQueue.Enqueue(root);
+        _entVisited.Clear();
+        while (_entQueue.Count > 0 && _entVisited.Count < 200000)
+        {
+            var node = _entQueue.Dequeue();
+            if (node == 0 || node == head || !_entVisited.Add(node)) continue;
+
+            // One read for the whole node — Left/Right/IsNil/KeyId/ValueEntityPtr are contiguous in
+            // 48 bytes, so this replaces 5 separate ReadProcessMemory syscalls per node with one.
+            if (_reader.TryReadBytes(node, _nodeBuf) < _nodeBuf.Length) continue;
+            if (_nodeBuf[Poe2.StdMapNode.IsNil] != 0) continue; // sentinel/nil — don't traverse its children
+
+            var id = BitConverter.ToUInt32(_nodeBuf, Poe2.StdMapNode.KeyId);
+            var entity = (nint)BitConverter.ToInt64(_nodeBuf, Poe2.StdMapNode.ValueEntityPtr);
+            _entQueue.Enqueue((nint)BitConverter.ToInt64(_nodeBuf, Poe2.StdMapNode.Left));
+            _entQueue.Enqueue((nint)BitConverter.ToInt64(_nodeBuf, Poe2.StdMapNode.Right));
+
+            if (entity == 0 || id >= Poe2.EntityList.VisualIdThreshold) continue;
+
+            yield return (id, entity);
+        }
     }
 
     /// <summary>Drop every frozen per-entity cache entry for an address whose occupant has changed
@@ -805,8 +831,7 @@ public sealed partial class Poe2Live
 
     /// <summary>
     /// Every terrain-tile path in the area, clustered the same way as landmarks, including tiles that
-    /// are not route goals. Cached per area. At most 64 clusters per path (the largest), so a floor
-    /// tile that covers the map does not flood the editor.
+    /// are not route goals. Cached per area.
     /// </summary>
     public IReadOnlyList<TileSpot> TileSpots(nint areaInstance, int gap)
     {
@@ -850,19 +875,14 @@ public sealed partial class Poe2Live
         foreach (var (path, cells) in cellsByPath)
         {
             var clusters = ClusterTiles(cells, gap);
-            if (clusters.Count > 64)
-                clusters.Sort((a, b) => b.Count.CompareTo(a.Count));
-            var capped = clusters.Count > 64;
-            var take = Math.Min(clusters.Count, 64);
             var name = LandmarkName(path);
-            for (var i = 0; i < take; i++)
+            foreach (var cluster in clusters)
             {
                 double sx = 0, sy = 0;
-                var cluster = clusters[i];
                 foreach (var (tx, ty) in cluster) { sx += tx; sy += ty; }
                 var center = new System.Numerics.Vector2(
                     (float)(sx / cluster.Count * cell), (float)(sy / cluster.Count * cell));
-                result.Add(new TileSpot(name, path, center, cluster.Count, capped));
+                result.Add(new TileSpot(name, path, center, cluster.Count));
             }
         }
         return result;

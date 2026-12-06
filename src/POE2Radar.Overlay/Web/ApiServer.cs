@@ -467,7 +467,15 @@ public sealed class ApiServer : IDisposable
                     var x = root.TryGetProperty("x", out var xv) && xv.TryGetInt32(out var xi) ? xi : 0;
                     var y = root.TryGetProperty("y", out var yv) && yv.TryGetInt32(out var yi) ? yi : 0;
                     var global = root.TryGetProperty("global", out var gv) && gv.ValueKind == JsonValueKind.True;
-                    if (op == "delete") _points.Remove(area, name, x, y);
+                    if (op == "update")
+                    {
+                        if (!_points.Update(area, name, x, y, Str(root, "newName") ?? "", global))
+                        {
+                            Write(ctx, 409, JsonSerializer.Serialize(new { error = "Point missing or name already in use" }, Json));
+                            break;
+                        }
+                    }
+                    else if (op == "delete") _points.Remove(area, name, x, y);
                     else _points.Add(area, name, x, y, global);
                 }
                 catch (JsonException) { }

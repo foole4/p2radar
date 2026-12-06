@@ -70,6 +70,26 @@ public sealed class PointMarkStore
         }
     }
 
+    public bool Update(string area, string name, int x, int y, string newName, bool global)
+    {
+        newName = newName.Trim();
+        if (newName.Length is 0 or > 80) return false;
+        lock (_gate)
+        {
+            var index = _marks.FindIndex(m => string.Equals(m.Area, area, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase) && m.X == x && m.Y == y);
+            if (index < 0) return false;
+            if (_marks.Where((_, i) => i != index).Any(m =>
+                string.Equals(m.Area, area, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(m.Name, newName, StringComparison.OrdinalIgnoreCase) && m.X == x && m.Y == y))
+                return false;
+            _marks[index] = _marks[index] with { Name = newName, Global = global };
+            Publish();
+            Save();
+            return true;
+        }
+    }
+
     public void Remove(string area, string name, int x, int y)
     {
         lock (_gate)

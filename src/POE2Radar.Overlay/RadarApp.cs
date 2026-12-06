@@ -50,7 +50,12 @@ public sealed class RadarApp : IDisposable
     private Func<string, DisplayRule?>? _resolveTileDraw;
     private readonly LandmarkStore _landmarkStore;
     private readonly PointMarkStore _points;
-    private volatile MapPicture? _mapPicture;
+    private MapPicture? _mapPicture;
+    private sealed record EditorMap(nint Instance, MapPicture Picture, Poe2Live.MapEntity[] Entities);
+    private volatile EditorMap? _editorMap;
+    private Poe2Live.MapEntity[] _mapEntities = [];
+    private long _nextMapScan;
+    private long _mapRequestedUntil;
     private readonly ModCatalog _modCatalog;
     private readonly Pricing.PriceBook _priceBook;
     private readonly Plugins.PluginHost _plugins;
@@ -1448,6 +1453,10 @@ public sealed class RadarApp : IDisposable
         if (zoned)
         {
             _terrain = null;
+            _mapPicture = null;
+            _editorMap = null;
+            _mapEntities = [];
+            _nextMapScan = 0;
             _planTerrain = null;
             _doorSource = null;
             _routeLines = null;
@@ -1476,6 +1485,22 @@ public sealed class RadarApp : IDisposable
         _charLevel = _live.PlayerLevel(localPlayer);   // changes ~never; 30 Hz is plenty
         _terrain ??= _live.Terrain(areaInstance);
         _entities = _live.Entities(areaInstance);
+        if (_mapPicture is null || _mapPicture.Hash != areaHash)
+        {
+            _mapPicture = MapPicture.Build(_terrain, areaCode, _live.AreaName(areaInstance), areaHash);
+            _editorMap = null;
+            _mapEntities = [];
+            _nextMapScan = 0;
+        }
+        var entityGoals = _landmarkStore.HasEntityGoals(areaCode);
+        var now = Environment.TickCount64;
+        if (_mapPicture is { } picture)
+        {
+            if (_editorMap is null) _editorMap = new EditorMap(areaInstance, picture, []);
+            if ((entityGoals || now < Volatile.Read(ref _mapRequestedUntil)) && now >= _nextMapScan)
+                RefreshEditorObjects(areaInstance, localPlayer, picture);
+        }
+
         // Drop the local player's own entity — it lives in the AwakeEntities map like any
         // other Player, but the dedicated center blip already represents "you" (gated by
         // ShowPlayerBlip). Without this, a Player-category dot renders at map-center even with
@@ -1528,16 +1553,18 @@ public sealed class RadarApp : IDisposable
         _priceBook.SetDetectedLeague(_live.LeagueName(areaInstance));
         _landmarks = _live.Landmarks(areaInstance); // cached per area in Poe2Live
         var pins = _points.For(areaCode);
-        if (pins.Length > 0)
+        if (pins.Length > 0 || entityGoals)
         {
-            var withPins = new List<Poe2Live.Landmark>(_landmarks.Count + pins.Length);
-            withPins.AddRange(_landmarks);
+            var goals = new List<Poe2Live.Landmark>(_landmarks.Count + pins.Length);
+            goals.AddRange(_landmarks);
             foreach (var pin in pins)
-                withPins.Add(new Poe2Live.Landmark(pin.Name, "point/" + pin.Name, new NumVec2(pin.X, pin.Y), 1, pin.Name));
-            _landmarks = withPins;
+                goals.Add(new Poe2Live.Landmark(pin.Name, "point/" + pin.Name, new NumVec2(pin.X, pin.Y), 1, pin.Name));
+            if (entityGoals)
+                foreach (var obj in _mapEntities)
+                    if (_landmarkStore.EntityGoal(areaCode, obj.Path) is { } label)
+                        goals.Add(new Poe2Live.Landmark(label, "entity/" + obj.Path, obj.Grid, 1, label, obj.Id));
+            _landmarks = goals;
         }
-        if (_mapPicture is null || _mapPicture.Hash != areaHash)
-            _mapPicture = MapPicture.Build(_terrain, areaCode, _live.AreaName(areaInstance), areaHash);
 
         // Decide which mobs get an HP bar + their style ONCE here (rule resolve + colour parse) —
         // the per-render-frame path then only re-reads position/HP for this small set. Returns a fresh
@@ -2153,15 +2180,32 @@ public sealed class RadarApp : IDisposable
         return tr is { Hide: false } ? (tr.Label ?? "") : null;
     }
 
+    private void RefreshEditorObjects(nint areaInstance, nint localPlayer, MapPicture picture)
+    {
+        var objects = new Dictionary<uint, Poe2Live.MapEntity>();
+        bool Inside(NumVec2 g) => g.X >= 0 && g.X < picture.GridW && g.Y >= 0 && g.Y < picture.GridH;
+        foreach (var obj in _live.SleepingMapEntities(areaInstance))
+            if (Inside(obj.Grid)) objects[obj.Id] = obj;
+        foreach (var dot in _entities)
+        {
+            objects.Remove(dot.Id);
+            if (dot.Address != localPlayer && dot.Metadata.StartsWith("Metadata/", StringComparison.Ordinal) && Inside(dot.Grid))
+                objects[dot.Id] = new Poe2Live.MapEntity(dot.Id, dot.Metadata, dot.Grid, false);
+        }
+        _mapEntities = objects.Values.ToArray();
+        _editorMap = new EditorMap(areaInstance, picture, _mapEntities);
+        _nextMapScan = Environment.TickCount64 + 1000;
+    }
+
     /// <summary>Every found tile cluster for the landmark editor. A tile already surfaced as a landmark
     /// is marked <c>goal</c>. Read on the HTTP thread from the API reader; cached per area.</summary>
-    private object TileCatalog(IReadOnlyList<Poe2Live.Landmark> marks)
+    private object TileCatalog(nint areaInstance, IReadOnlyList<Poe2Live.Landmark> marks)
     {
         IReadOnlyList<Poe2Live.TileSpot> spots;
         try
         {
-            spots = _areaInstanceForApi != 0
-                ? _liveApi.TileSpots(_areaInstanceForApi, _settings.LandmarkClusterGap)
+            spots = areaInstance != 0
+                ? _liveApi.TileSpots(areaInstance, _settings.LandmarkClusterGap)
                 : Array.Empty<Poe2Live.TileSpot>();
         }
         catch
@@ -2196,13 +2240,18 @@ public sealed class RadarApp : IDisposable
     /// <summary>Walkable preview plus the live player, landmarks and saved points for the editor.</summary>
     private object MapJson()
     {
-        var pic = _mapPicture;
+        Volatile.Write(ref _mapRequestedUntil, Environment.TickCount64 + 3000);
+        var map = _editorMap;
         var s = _state;
-        var marks = s?.Landmarks ?? Array.Empty<Poe2Live.Landmark>();
+        if (!s.InGame || map is null || map.Instance != _areaInstanceForApi || map.Picture.Hash != s.AreaHash)
+            map = null;
+        var pic = map?.Picture;
+        var marks = map is null ? Array.Empty<Poe2Live.Landmark>() : s.Landmarks;
         return new
         {
             hash = pic?.Hash ?? 0,
-            area = pic?.Area ?? s?.AreaCode ?? "",
+            instance = map?.Instance.ToString() ?? "",
+            area = pic?.Area ?? "",
             title = pic?.Title ?? "",
             gridW = pic?.GridW ?? 0,
             gridH = pic?.GridH ?? 0,
@@ -2214,7 +2263,16 @@ public sealed class RadarApp : IDisposable
             playerY = s?.Player.Y ?? 0,
             inGame = s?.InGame ?? false,
             marks = marks.Select(l => new { name = l.CuratedName ?? l.Name, path = l.Path, x = l.Center.X, y = l.Center.Y }),
-            tiles = TileCatalog(marks),
+            tiles = TileCatalog(map?.Instance ?? 0, marks),
+            entities = (map?.Entities ?? []).Select(e => new
+            {
+                path = e.Path,
+                x = e.Grid.X,
+                y = e.Grid.Y,
+                sleeping = e.Sleeping,
+                goal = _landmarkStore.EntityGoal(pic!.Area, e.Path) != null,
+            }),
+            targets = _landmarkStore.UserEntries(),
             points = _points.Snapshot.Select(p => new { area = p.Area, name = p.Name, x = p.X, y = p.Y, global = p.Global }),
             names = _points.Names(),
         };

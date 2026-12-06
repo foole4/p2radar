@@ -58,11 +58,34 @@ public sealed class LandmarkStore
     private static bool TryUser(Dictionary<string, Dictionary<string, string?>> data, string area, string path, out string? label)
     {
         label = null;
-        if (data.TryGetValue(area, out var m))
-            foreach (var (pat, val) in m)
-                if (!string.IsNullOrEmpty(pat) && path.Contains(pat, StringComparison.OrdinalIgnoreCase)) { label = val; return true; }
+        if (!data.TryGetValue(area, out var entries)) return false;
+        if (entries.TryGetValue(path, out label)) return true;
+        foreach (var (pat, val) in entries)
+            if (!string.IsNullOrEmpty(pat) && path.Contains(pat, StringComparison.OrdinalIgnoreCase)) { label = val; return true; }
         return false;
     }
+
+    private const string EntityPrefix = "entity/Metadata/";
+
+    public bool HasEntityGoals(string area)
+    {
+        var snap = _snap;
+        return HasGoals(area) || HasGoals("*");
+
+        bool HasGoals(string scope) => snap.TryGetValue(scope, out var entries)
+            && entries.Any(e => e.Value != null && e.Key.StartsWith(EntityPrefix, StringComparison.Ordinal));
+    }
+
+    public string? EntityGoal(string area, string path)
+    {
+        var snap = _snap;
+        var key = "entity/" + path;
+        if (snap.TryGetValue(area, out var local) && local.TryGetValue(key, out var label)) return label;
+        return snap.TryGetValue("*", out var global) && global.TryGetValue(key, out label) ? label : null;
+    }
+
+    public Entry[] UserEntries() => _snap.SelectMany(area => area.Value.Select(entry =>
+        new Entry(area.Key, entry.Key, entry.Value, "user", entry.Value is null))).ToArray();
 
     /// <summary>The merged baked+user table as a flat, ordered list for the dashboard (each row tagged
     /// baked/user + suppressed).</summary>

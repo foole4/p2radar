@@ -830,24 +830,31 @@ internal static class DashboardHtml
     <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line)">
       <b style="font-family:Cinzel,Georgia,serif;color:var(--gold-bright)">Редактор Landmarks</b>
       <span id="markTitle" style="opacity:.8"></span>
+      <button type="button" class="addbtn" id="markZoomOut" title="Отдалить">−</button>
+      <button type="button" class="addbtn" id="markZoomIn" title="Приблизить">+</button>
+      <button type="button" class="addbtn" id="markFit">Вписать</button>
       <button type="button" class="addbtn" id="markClose" style="margin-left:auto;width:auto">Закрыть</button>
     </div>
     <div style="display:flex;gap:12px;padding:10px;min-height:0;flex:1">
-      <canvas id="markMap" style="flex:1;min-width:0;background:#0c0a07;border-radius:6px"></canvas>
-      <div style="width:280px;overflow:auto">
-        <div class="hint-row">Серые точки — все тайлы, найденные на этой карте. Голубые — уже цели маршрута. Выбери тайл на карте или в списке, задай имя и нажми «Добавить цель». Клик по пустой земле ставит точку на этой раскладке.</div>
-        <input id="markName" placeholder="Имя, например Boss" style="width:100%;margin:8px 0;box-sizing:border-box;background:#0c0a07;color:var(--ink);border:1px solid var(--line);border-radius:3px;padding:6px 8px">
+      <div style="flex:1;min-width:0;position:relative">
+        <canvas id="markMap" style="position:absolute;width:100%;height:100%;touch-action:none;background:#0c0a07;border-radius:6px"></canvas>
+      </div>
+      <div style="width:min(340px,45%);overflow:auto">
+        <div class="hint-row">Колесо приближает карту, перетаскивание перемещает её. Клик выбирает объект или ставит точку.</div>
+        <label class="drflag"><input type="checkbox" data-map-layer="tile" checked> Тайлы</label>
+        <label class="drflag"><input type="checkbox" data-map-layer="awake" checked> Активные</label>
+        <label class="drflag"><input type="checkbox" data-map-layer="sleeping" checked> Спящие</label>
+        <input id="markName" maxlength="80" placeholder="Название цели" style="width:100%;margin:8px 0;box-sizing:border-box">
         <label class="drflag"><input type="radio" name="markScope" value="area" checked> Эта карта</label>
-        <label class="drflag"><input type="radio" name="markScope" value="all"> Общее имя</label>
+        <label class="drflag"><input type="radio" name="markScope" value="all"> <span id="markGlobalLabel">Все карты</span></label>
         <button type="button" class="addbtn" id="markAdd">Добавить цель</button>
-        <div id="markHint" class="hint-row"></div>
-        <div class="sect">Найденные тайлы</div>
-        <input id="markTileFilter" placeholder="фильтр по имени или пути" style="width:100%;margin:6px 0;box-sizing:border-box;background:#0c0a07;color:var(--ink);border:1px solid var(--line);border-radius:3px;padding:6px 8px">
+        <button type="button" class="addbtn" id="markCancel" hidden>Отмена</button>
+        <div id="markHint" class="hint-row" role="status"></div>
+        <div class="sect">Сохранённые цели</div>
+        <div id="markTargets"></div>
+        <div class="sect">Объекты карты</div>
+        <input id="markTileFilter" placeholder="Фильтр по имени или пути" style="width:100%;margin:6px 0;box-sizing:border-box">
         <div id="markTiles"></div>
-        <div class="sect">Эта карта</div>
-        <div id="markHere"></div>
-        <div class="sect">Общие имена</div>
-        <div id="markAll"></div>
       </div>
     </div>
   </div>
@@ -1355,10 +1362,7 @@ function pollAuto(){
       const btn=$('#autoGo'); if(btn) btn.onclick=()=>fetch('/api/plugins',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:runPick(),enabled:!autoOn})}).catch(()=>{});
       const skip=$('#autoSkip'); if(skip) skip.onclick=()=>fetch('/api/plugins',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:'automap',action:'skip'})}).catch(()=>{});
       const ed=$('#openMarks'); if(ed) ed.onclick=openMapEditor;
-      const close=$('#markClose'); if(close) close.onclick=closeMapEditor;
-      const tf=$('#markTileFilter'); if(tf) tf.oninput=()=>{ tileSig=''; paintTiles(); drawMap(); };
-      const add=$('#markAdd'); if(add) add.onclick=addMark;
-      const cv=$('#markMap'); if(cv) cv.onclick=markClick;
+
     }
     paintParty(d.party, plugs);
     if(autoBuilt||activeTab!=='automap'){ if(activeTab==='automap') paintBoss(); return; }
@@ -1377,172 +1381,264 @@ function pollAuto(){
     paintBoss();
   }).catch(()=>{});
 }
-let markTimer=0, markData=null, markHit=null, markFocus='', tileSig='', bossSig='';
+let markTimer=0, markData=null, markHit=null, markEdit=null, tileSig='', targetSig='', bossSig='';
+let markZoom=1, markPanX=0, markPanY=0, markFit=null, markDrag=null, markBackground=null;
+let markRevision=0, markLoading=null, markBusy=false;
+let mapCandidates=[];
+const markLayerNames={tile:'Тайл', awake:'Активный', sleeping:'Спящий'};
+const markLayerColors={tile:'#989083', awake:'#78c891', sleeping:'#b598ed'};
+function markHint(message){ $('#markHint').textContent=message; }
+function resetMarkView(){ markZoom=1; markPanX=0; markPanY=0; }
+function resetMarkSelection(){
+  markHit=null; markEdit=null; $('#markName').value='';
+  $('#markGlobalLabel').textContent='Все карты';
+  document.querySelector('input[name="markScope"][value="area"]').checked=true;
+  $$('input[name="markScope"]').forEach(input=>input.disabled=false);
+  $('#markAdd').textContent='Добавить цель';
+  $('#markCancel').hidden=true;
+}
 function openMapEditor(){
-  const pop=$('#markPop'); if(!pop) return;
-  pop.style.display='block';
+  $('#markPop').style.display='block';
+  if(markTimer) return;
+  resetMarkSelection();
   refreshMap();
-  if(markTimer) clearInterval(markTimer);
-  markTimer=setInterval(refreshMap, 1000);
+  markTimer=setInterval(refreshMap,1000);
 }
 function closeMapEditor(){
-  const pop=$('#markPop'); if(pop) pop.style.display='none';
-  if(markTimer){ clearInterval(markTimer); markTimer=0; }
+  $('#markPop').style.display='none';
+  clearInterval(markTimer); markTimer=0; markRevision++;
 }
 async function refreshMap(){
-  const pop=$('#markPop'); if(!pop || pop.style.display==='none') return;
-  try{ markData=await getJSON('/api/map'); drawMap(); paintMarkLists(); }catch(e){}
+  if($('#markPop').style.display==='none' || markBusy || markLoading===markRevision) return;
+  const revision=markRevision;
+  markLoading=revision;
+  try{
+    const data=await getJSON('/api/map');
+    if(revision!==markRevision) return;
+    if(data.instance!==markData?.instance || data.hash!==markData?.hash){
+      resetMarkSelection(); resetMarkView(); markBackground=null;
+      markHint(data.pw?'':'Откройте зону в игре для выбора объектов.');
+    }
+    markData=data;
+    updateMapCandidates(); paintMarkLists(); drawMap();
+  }catch(e){ if(revision===markRevision) markHint('Не удалось обновить карту.'); }
+  finally{ if(markLoading===revision) markLoading=null; }
 }
+function updateMapCandidates(){
+  const layers=new Set($$('[data-map-layer]:checked').map(input=>input.dataset.mapLayer));
+  const query=$('#markTileFilter').value.trim().toLowerCase();
+  const objects=(markData?.entities||[]).map(e=>({
+    ...e, name:e.path.split('/').pop(), layer:e.sleeping?'sleeping':'awake'
+  }));
+  const tiles=(markData?.tiles||[]).map(t=>({...t, layer:'tile'}));
+  mapCandidates=tiles.concat(objects).filter(m=>layers.has(m.layer)
+    && (m.name.toLowerCase().includes(query) || m.path.toLowerCase().includes(query)));
+  paintTiles();
+}
+function mapToScreen(x,y){ return [markFit.ox+x*markFit.k, markFit.oy+y*markFit.k]; }
+function savedPointSpots(){ return (markData?.points||[]).filter(p=>p.area.toLowerCase()===markData?.area.toLowerCase()); }
 function drawMap(){
-  const canvas=$('#markMap'); if(!canvas||!markData||!markData.pw) return;
-  const rect=canvas.getBoundingClientRect();
-  const dpr=window.devicePixelRatio||1;
-  canvas.width=Math.max(1, Math.floor(rect.width*dpr));
-  canvas.height=Math.max(1, Math.floor(rect.height*dpr));
+  const canvas=$('#markMap'), rect=canvas.getBoundingClientRect();
+  const w=rect.width, h=rect.height, dpr=window.devicePixelRatio||1;
+  if(!w||!h) return;
+  const width=Math.round(w*dpr), height=Math.round(h*dpr);
+  if(canvas.width!==width || canvas.height!==height){ canvas.width=width; canvas.height=height; }
   const ctx=canvas.getContext('2d');
   ctx.setTransform(dpr,0,0,dpr,0,0);
-  const w=rect.width, h=rect.height;
-  const scale=Math.min(w/markData.pw, h/markData.ph);
-  const ox=(w-markData.pw*scale)/2, oy=(h-markData.ph*scale)/2;
-  canvas._fit={scale:scale, ox:ox, oy:oy, step:markData.step||1};
   ctx.fillStyle='#0c0a07'; ctx.fillRect(0,0,w,h);
-  let raw=''; try{ raw=atob(markData.bits||''); }catch(e){ raw=''; }
-  const off=document.createElement('canvas');
-  off.width=markData.pw; off.height=markData.ph;
-  const img=off.getContext('2d').createImageData(markData.pw, markData.ph);
-  for(let i=0;i<raw.length && i*4+3<img.data.length;i++){
-    const on=raw.charCodeAt(i)&1, o=i*4;
-    img.data[o]=on?92:16; img.data[o+1]=on?104:12; img.data[o+2]=on?64:8; img.data[o+3]=255;
+  markFit=null;
+  if(!markData?.pw || !markData.ph){ $('#markTitle').textContent=''; return; }
+  const scale=Math.min(w/markData.pw,h/markData.ph)*markZoom;
+  const ox=(w-markData.pw*scale)/2+markPanX, oy=(h-markData.ph*scale)/2+markPanY;
+  markFit={ox,oy,k:scale/markData.step};
+  if(!markBackground || markBackground.bits!==markData.bits){
+    const off=document.createElement('canvas');
+    off.width=markData.pw; off.height=markData.ph;
+    const offCtx=off.getContext('2d'), img=offCtx.createImageData(off.width,off.height);
+    const raw=atob(markData.bits||'');
+    for(let i=0;i<raw.length && i*4+3<img.data.length;i++){
+      const on=raw.charCodeAt(i)&1, o=i*4;
+      img.data.set(on?[92,104,64,255]:[16,12,8,255],o);
+    }
+    offCtx.putImageData(img,0,0);
+    markBackground={bits:markData.bits,canvas:off};
   }
-  off.getContext('2d').putImageData(img,0,0);
   ctx.imageSmoothingEnabled=false;
-  ctx.drawImage(off, ox, oy, markData.pw*scale, markData.ph*scale);
-  const to=(x,y)=>[ox+(x/(markData.step||1))*scale, oy+(y/(markData.step||1))*scale];
-  const tiles=markData.tiles||[];
-  const q=(($('#markTileFilter')||{}).value||'').trim().toLowerCase();
-  const tileMatch=m=>{
-    if(!q) return true;
-    return String(m.name||'').toLowerCase().includes(q) || String(m.path||'').toLowerCase().includes(q);
-  };
-  if(tiles.length){
-    tiles.forEach(m=>{
-      if(!m.goal && !tileMatch(m) && m.path!==markFocus) return;
-      const p=to(m.x,m.y);
-      const on=markFocus && m.path===markFocus;
-      ctx.fillStyle=on?'#e0a050':(m.goal?'#7ec8ff':'#8a8174');
-      ctx.beginPath(); ctx.arc(p[0],p[1], on?5:(m.goal?4:2.5), 0, 6.28); ctx.fill();
-    });
-  }else{
-    (markData.marks||[]).forEach(m=>{
-      if(String(m.path||'').indexOf('point/')===0) return;
-      const p=to(m.x,m.y);
-      ctx.fillStyle='#7ec8ff'; ctx.beginPath(); ctx.arc(p[0],p[1],4,0,6.28); ctx.fill();
-    });
+  ctx.drawImage(markBackground.canvas,ox,oy,markData.pw*scale,markData.ph*scale);
+  function dot(x,y,r,color){
+    const [px,py]=mapToScreen(x,y);
+    if(px < -r || py < -r || px > w+r || py > h+r) return;
+    ctx.fillStyle=color; ctx.beginPath(); ctx.arc(px,py,r,0,Math.PI*2); ctx.fill();
   }
-  (markData.points||[]).filter(p=>p.area===markData.area).forEach(pt=>{
-    const p=to(pt.x,pt.y);
-    ctx.fillStyle='#e0a050'; ctx.fillRect(p[0]-3,p[1]-3,6,6);
-  });
-  const pl=to(markData.playerX||0, markData.playerY||0);
+  mapCandidates.forEach(m=>dot(m.x,m.y,m.goal?4:2.5,m.goal?'#7ec8ff':markLayerColors[m.layer]));
+  savedPointSpots().forEach(p=>dot(p.x,p.y,4,'#7ec8ff'));
+  if(markHit) dot(markHit.x,markHit.y,5,'#e0a050');
+  const player=mapToScreen(markData.playerX,markData.playerY);
   ctx.strokeStyle='#f0d78c'; ctx.lineWidth=2;
-  ctx.beginPath(); ctx.arc(pl[0],pl[1],6,0,6.28); ctx.stroke();
-  const kinds={};
-  tiles.forEach(t=>{ if(t.path) kinds[t.path]=1; });
-  const found=Object.keys(kinds).length;
-  const title=$('#markTitle'); if(title) title.textContent=(markData.title||markData.area||'нет карты')+' · '+markData.gridW+'×'+markData.gridH+(found?' · тайлов '+found:'');
+  ctx.beginPath(); ctx.arc(player[0],player[1],6,0,Math.PI*2); ctx.stroke();
+  $('#markTitle').textContent=markData.title+' · '+markData.gridW+'×'+markData.gridH;
+}
+function zoomMarkMap(factor,x,y){
+  if(!markFit) return;
+  const rect=$('#markMap').getBoundingClientRect();
+  x??=rect.width/2; y??=rect.height/2;
+  const next=Math.max(1,Math.min(16,markZoom*factor)), ratio=next/markZoom;
+  markPanX=(markPanX+rect.width/2-x)*ratio+x-rect.width/2;
+  markPanY=(markPanY+rect.height/2-y)*ratio+y-rect.height/2;
+  markZoom=next;
+  if(next===1) resetMarkView();
+  drawMap();
+}
+function selectMapObject(spot){
+  resetMarkSelection();
+  markHit={...spot, kind:spot.layer==='tile'?'tile':'entity'};
+  $('#markName').value=spot.name.slice(0,80);
+  markHint(markLayerNames[spot.layer]+' · '+spot.path);
+  drawMap();
 }
 function markClick(ev){
-  const canvas=$('#markMap'); if(!canvas||!canvas._fit||!markData) return;
-  const r=canvas.getBoundingClientRect(), fit=canvas._fit;
-  const gx=Math.round((ev.clientX-r.left-fit.ox)/fit.scale*fit.step);
-  const gy=Math.round((ev.clientY-r.top-fit.oy)/fit.scale*fit.step);
-  const pool=(markData.tiles&&markData.tiles.length)?markData.tiles:(markData.marks||[]).filter(m=>String(m.path||'').indexOf('point/')!==0);
-  let best=null, bd=30*30;
-  pool.forEach(m=>{
-    const dx=m.x-gx, dy=m.y-gy, d=dx*dx+dy*dy;
-    if(d<bd){ bd=d; best=m; }
-  });
-  const box=$('#markName');
-  if(best){
-    markFocus=best.path||'';
-    markHit={kind:'tile', path:best.path, name:best.name, x:Math.round(best.x), y:Math.round(best.y)};
-    if(box) box.value=best.name||'';
-  }else{
-    markFocus='';
-    markHit={kind:'point', x:gx, y:gy};
+  if(!markFit || !markData.area || markBusy) return;
+  const r=$('#markMap').getBoundingClientRect(), x=ev.clientX-r.left, y=ev.clientY-r.top;
+  const gx=Math.round((x-markFit.ox)/markFit.k), gy=Math.round((y-markFit.oy)/markFit.k);
+  if(gx<0 || gy<0 || gx>=markData.gridW || gy>=markData.gridH) return;
+  let best=null, nearest=9*9;
+  const consider=(m,point)=>{
+    const p=mapToScreen(m.x,m.y), d=(p[0]-x)**2+(p[1]-y)**2;
+    if(d<nearest){ nearest=d; best={m,point}; }
+  };
+  savedPointSpots().forEach(m=>consider(m,true));
+  mapCandidates.forEach(m=>consider(m,false));
+  if(best?.point) editMark({...best.m,kind:'point'});
+  else if(best) selectMapObject(best.m);
+  else{
+    resetMarkSelection();
+    markHit={kind:'point',x:gx,y:gy};
+    $('#markGlobalLabel').textContent='Общее имя';
+    markHint('Точка '+gx+', '+gy);
+    drawMap();
   }
-  const hint=$('#markHint');
-  if(hint) hint.textContent=best?((best.goal?'Уже цель':'Доступен')+' · «'+(best.name||'')+'»'):('Точка '+gx+', '+gy);
-  tileSig='';
-  paintTiles();
-  drawMap();
 }
-async function addMark(){
-  if(!markData||!markHit){ const hint=$('#markHint'); if(hint) hint.textContent='Сначала кликни по карте'; return; }
-  const name=(($('#markName')||{}).value||'').trim();
-  if(!name) return;
-  const all=!!document.querySelector('input[name="markScope"][value="all"]:checked');
-  if(markHit.kind==='tile' && markHit.path){
-    await fetch('/api/landmarks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({set:{area:all?'*':(markData.area||'*'), pattern:markHit.path, label:name}})});
-  }else{
-    await fetch('/api/points',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'add', area:markData.area, name:name, x:markHit.x, y:markHit.y, global:all})});
+async function saveMark(url,body){
+  if(markBusy) return;
+  markBusy=true; markRevision++;
+  let saved=false;
+  try{
+    const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!r.ok) throw new Error(await r.text());
+    saved=true;
+    resetMarkSelection(); bossSig='';
+  }catch(e){ markHint('Не удалось сохранить изменение.'); }
+  finally{ markBusy=false; }
+  if(saved){ await refreshMap(); markHint('Изменения сохранены.'); paintBoss(); }
+}
+function addMark(){
+  const name=$('#markName').value.trim();
+  const global=document.querySelector('input[name="markScope"][value="all"]').checked;
+  if(!name){ markHint('Введите название цели.'); return; }
+  if(markEdit){
+    if(markEdit.kind==='point') return saveMark('/api/points',{...markEdit,op:'update',newName:name,global});
+    return saveMark('/api/landmarks',{set:{area:markEdit.area,pattern:markEdit.pattern,label:name}});
   }
-  bossSig='';
-  refreshMap();
-  paintBoss();
+  if(!markData?.area || !markHit){ markHint('Выберите объект или точку на карте.'); return; }
+  if(markHit.kind==='point')
+    return saveMark('/api/points',{op:'add',area:markData.area,name,x:markHit.x,y:markHit.y,global});
+  const pattern=markHit.kind==='entity'?'entity/'+markHit.path:markHit.path;
+  return saveMark('/api/landmarks',{set:{area:global?'*':markData.area,pattern,label:name}});
+}
+function editMark(target){
+  if(markBusy) return;
+  resetMarkSelection(); markEdit=target;
+  if(target.kind==='point') $('#markGlobalLabel').textContent='Общее имя';
+  $('#markName').value=target.name||'';
+  const scope=target.area==='*'||target.global?'all':'area';
+  document.querySelector('input[name="markScope"][value="'+scope+'"]').checked=true;
+  $$('input[name="markScope"]').forEach(input=>input.disabled=target.kind!=='point');
+  $('#markAdd').textContent='Сохранить';
+  $('#markCancel').hidden=false;
+  $('#markName').focus();
+  markHint(target.kind==='point'?'Переименование точки':'Переименование цели · '+target.area);
+  drawMap();
 }
 function paintMarkLists(){
-  const here=$('#markHere'), all=$('#markAll'); if(!here||!all||!markData) return;
-  const area=markData.area||'';
-  const pts=(markData.points||[]).filter(p=>p.area===area);
-  here.innerHTML=pts.length?pts.map(p=>'<div class="kv"><span>'+esc(p.name)+' · '+p.x+','+p.y+(p.global?' · общее':'')+'</span><button type="button" data-area="'+esc(p.area)+'" data-name="'+esc(p.name)+'" data-x="'+p.x+'" data-y="'+p.y+'">×</button></div>').join(''):'<div class="hint-row">Точек на этой карте нет</div>';
-  const names={};
-  (markData.points||[]).forEach(p=>{ if(p.global && p.name) names[p.name]=1; });
-  (markData.names||[]).forEach(n=>{ if(n) names[n]=1; });
-  const keys=Object.keys(names).sort();
-  all.innerHTML=keys.length?keys.map(n=>'<div class="kv"><span>'+esc(n)+'</span></div>').join(''):'<div class="hint-row">Общих имён нет</div>';
-  here.querySelectorAll('button').forEach(b=>b.onclick=async()=>{
-    await fetch('/api/points',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'delete', area:b.dataset.area, name:b.dataset.name, x:+b.dataset.x, y:+b.dataset.y})});
-    bossSig=''; refreshMap(); paintBoss();
+  const targets=(markData.points||[]).map(p=>({...p,kind:'point'}))
+    .concat((markData.targets||[]).map(t=>({...t,name:t.label,kind:t.pattern.startsWith('entity/')?'entity':'tile'})));
+  const area=markData.area.toLowerCase();
+  const rank=t=>t.area.toLowerCase()===area?0:t.area==='*'?1:2;
+  targets.sort((a,b)=>rank(a)-rank(b) || (a.name||a.pattern).localeCompare(b.name||b.pattern));
+  const sig=JSON.stringify(targets);
+  if(sig===targetSig) return;
+  targetSig=sig;
+  const host=$('#markTargets');
+  host.innerHTML=targets.map((t,i)=>{
+    const detail=t.kind==='point'?'Точка '+t.x+', '+t.y:t.pattern.replace(/^entity\//,'');
+    const scope=t.area==='*'?'Все карты':t.area+(t.global?' · общее имя':'');
+    return '<div class="kv" title="'+esc(detail)+'"><span style="min-width:0;overflow-wrap:anywhere">'
+      +esc(t.name||detail)+'<br><small>'+esc(scope)+(t.suppressed?' · скрыто':'')+'</small></span>'
+      +'<span><button type="button" data-edit="'+i+'" aria-label="Переименовать">✎</button> '
+      +'<button type="button" data-remove="'+i+'" aria-label="Удалить">×</button></span></div>';
+  }).join('')||'<div class="hint-row">Целей пока нет.</div>';
+  host.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>editMark(targets[+b.dataset.edit]));
+  host.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>{
+    const t=targets[+b.dataset.remove];
+    if(t.kind==='point') saveMark('/api/points',{...t,op:'delete'});
+    else saveMark('/api/landmarks',{remove:{area:t.area,pattern:t.pattern}});
   });
-  paintTiles();
 }
 function paintTiles(){
-  const host=$('#markTiles'); if(!host||!markData) return;
-  const q=(($('#markTileFilter')||{}).value||'').trim().toLowerCase();
-  const groups={};
-  (markData.tiles||[]).forEach(t=>{
-    const k=t.path||'';
-    if(!k) return;
-    if(!groups[k]) groups[k]={path:k, name:t.name||'', goal:false, n:0, capped:false};
-    groups[k].n++;
-    if(t.goal) groups[k].goal=true;
-    if(t.capped) groups[k].capped=true;
-  });
-  let rows=Object.values(groups);
-  rows.sort((a,b)=>(a.goal-b.goal) || a.name.localeCompare(b.name));
-  if(q) rows=rows.filter(r=>r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q));
-  const sig=q+'|'+markFocus+'|'+rows.map(r=>r.path+':'+(r.goal?1:0)+':'+r.n).join('\n');
-  if(sig===tileSig && host.childElementCount) return;
+  const groups=new Map();
+  for(const m of mapCandidates){
+    const key=m.layer+':'+m.path;
+    if(groups.has(key)) groups.get(key).count++;
+    else groups.set(key,{...m,count:1});
+  }
+  const rows=[...groups.values()].sort((a,b)=>a.name.localeCompare(b.name)||a.layer.localeCompare(b.layer));
+  const sig=JSON.stringify(rows.map(r=>[r.layer,r.path,r.name,r.count,r.capped]));
+  if(sig===tileSig) return;
   tileSig=sig;
-  host.innerHTML=rows.length?rows.map(r=>
-    '<div class="kv marktile" data-path="'+esc(r.path)+'" title="'+esc(r.path)+'" style="cursor:pointer'+(markFocus===r.path?';outline:1px solid var(--gold)':'')+'"><span>'+esc(r.name)+'</span><span>'+(r.goal?'цель':'доступен')+' · '+r.n+(r.capped?'+':'')+'</span></div>'
-  ).join(''):'<div class="hint-row">'+(q?'Ничего не найдено':'Тайлы этой карты ещё читаются')+'</div>';
-  host.querySelectorAll('.marktile').forEach(el=>el.onclick=()=>selectTile(el.getAttribute('data-path')));
+  const host=$('#markTiles');
+  host.innerHTML=rows.map((m,i)=>
+    '<button type="button" data-spot="'+i+'" title="'+esc(m.path)+'" class="kv" style="width:100%;color:inherit;background:transparent;text-align:left"><span>'
+    +esc(m.name)+'</span><span>'+markLayerNames[m.layer]+' · '+m.count+(m.capped?'+':'')+'</span></button>'
+  ).join('')||'<div class="hint-row">В выбранных слоях ничего не найдено.</div>';
+  host.querySelectorAll('[data-spot]').forEach(b=>b.onclick=()=>{
+    const spot=rows[+b.dataset.spot];
+    const current=mapCandidates.find(m=>m.layer===spot.layer && m.path===spot.path);
+    if(current) selectMapObject(current);
+  });
 }
-function selectTile(path){
-  if(!markData||!path) return;
-  const spots=(markData.tiles||[]).filter(t=>t.path===path);
-  const spot=spots[0]; if(!spot) return;
-  markFocus=path;
-  markHit={kind:'tile', path:spot.path, name:spot.name, x:Math.round(spot.x), y:Math.round(spot.y)};
-  const box=$('#markName'); if(box) box.value=spot.name||'';
-  const hint=$('#markHint');
-  if(hint) hint.textContent=(spot.goal?'Уже цель':'Доступен')+' · «'+(spot.name||'')+'» · мест: '+spots.length;
-  tileSig='';
-  paintTiles();
-  drawMap();
-}
+$('#markClose').onclick=closeMapEditor;
+$('#markAdd').onclick=addMark;
+$('#markCancel').onclick=()=>{ resetMarkSelection(); markHint(''); drawMap(); };
+$('#markTileFilter').oninput=()=>{ updateMapCandidates(); drawMap(); };
+$$('[data-map-layer]').forEach(input=>input.onchange=()=>{ updateMapCandidates(); drawMap(); });
+$('#markFit').onclick=()=>{ resetMarkView(); drawMap(); };
+$('#markZoomIn').onclick=()=>zoomMarkMap(1.4);
+$('#markZoomOut').onclick=()=>zoomMarkMap(1/1.4);
+const markCanvas=$('#markMap');
+markCanvas.addEventListener('wheel',ev=>{
+  ev.preventDefault();
+  const rect=markCanvas.getBoundingClientRect();
+  zoomMarkMap(Math.exp(-Math.sign(ev.deltaY)*0.2),ev.clientX-rect.left,ev.clientY-rect.top);
+},{passive:false});
+markCanvas.onpointerdown=ev=>{
+  if(ev.button!==0 || markDrag) return;
+  markDrag={id:ev.pointerId,x:ev.clientX,y:ev.clientY,panX:markPanX,panY:markPanY,moved:false};
+  markCanvas.setPointerCapture(ev.pointerId);
+};
+markCanvas.onpointermove=ev=>{
+  if(markDrag?.id!==ev.pointerId) return;
+  const dx=ev.clientX-markDrag.x, dy=ev.clientY-markDrag.y;
+  if(!markDrag.moved && Math.hypot(dx,dy)<4) return;
+  markDrag.moved=true;
+  markPanX=markDrag.panX+dx; markPanY=markDrag.panY+dy; drawMap();
+};
+markCanvas.onpointerup=ev=>{
+  if(markDrag?.id!==ev.pointerId) return;
+  if(!markDrag.moved) markClick(ev);
+  markDrag=null;
+};
+markCanvas.onlostpointercapture=()=>{ markDrag=null; };
+new ResizeObserver(drawMap).observe(markCanvas);
 async function paintBoss(){
   const host=$('#bossPick');
   const hidden=document.querySelector('#autoFields input[data-key="boss"]');

@@ -14,13 +14,8 @@ if errorlevel 1 (
 set "OUT=%~dp0Poe2Radar"
 set "EXE=%OUT%\POE2Radar.Overlay.exe"
 
-if /I "%~1"=="build" set "FORCE=1"
-if /I "%~1"=="rebuild" set "FORCE=1"
-
 if not exist "%OUT%" mkdir "%OUT%"
-
-if defined FORCE goto :publish
-if exist "%EXE%" goto :run
+if /I "%~1"=="run" if exist "%EXE%" goto :run
 
 :publish
 where dotnet >nul 2>&1
@@ -31,7 +26,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo Building into Poe2Radar (first launch, or the "build" argument)...
+echo Building current source into Poe2Radar...
 dotnet publish "%~dp0src\POE2Radar.Overlay\POE2Radar.Overlay.csproj" ^
     -c Release -r win-x64 --self-contained true ^
     -p:PublishSingleFile=true ^
